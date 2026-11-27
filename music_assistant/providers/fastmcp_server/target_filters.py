@@ -15,6 +15,7 @@ from music_assistant_models.errors import InsufficientPermissions
 
 from music_assistant.controllers.music.constants import (
     LIVE_SOURCES_BROWSE_SCHEME,
+    PROVIDER_GROUP_BROWSE_PREFIX,
     RECOMMENDATIONS_BROWSE_SCHEME,
 )
 from music_assistant.helpers.provider_access import with_derived_provider_filter
@@ -147,6 +148,9 @@ def enforce_target_filters(
     for argument, value in arguments.items():
         if value is None or (rule := target_rule(command, argument)) is None:
             continue
+        if command == "music/browse" and argument == "path" and _is_provider_group_path(value):
+            # Browse checks the group members against the user's visible sources.
+            continue
         if rule.kind is TargetKind.PROTOCOL:
             _enforce_protocol_player(mass, str(value), getattr(user, "player_filter", None))
             continue
@@ -229,7 +233,7 @@ def filter_collection_result(user: Any, command: str, result: Any) -> Any:
                 if field.init and isinstance(value := getattr(result, field.name), list | tuple)
             },
         )
-    return _filter_rows(result, allowed, rule.row_attributes)
+    return _filter_rows(result, allowed, rule.row_attributes, browse=command == "music/browse")
 
 
 def with_visible_music_sources(mass: Any, user: Any) -> Any:
@@ -327,7 +331,9 @@ _INTERNAL_MUSIC_TARGETS = frozenset(
 _UNRESOLVED_SHARE_URL = "<unresolved share url>"
 
 
-def _filter_rows(result: Any, allowed: set[str], attributes: tuple[str, ...]) -> Any:
+def _filter_rows(
+    result: Any, allowed: set[str], attributes: tuple[str, ...], *, browse: bool = False
+) -> Any:
     """Drop sequence rows whose declared identity is outside the allowlist."""
     if not isinstance(result, list | tuple):
         return result
@@ -335,10 +341,24 @@ def _filter_rows(result: Any, allowed: set[str], attributes: tuple[str, ...]) ->
     filtered = tuple(
         item
         for item in result
-        if (row_ids := _row_ids(item, attributes)) & allowed
+        if (
+            browse
+            and _is_provider_group_path(
+                item.get("path") if isinstance(item, Mapping) else getattr(item, "path", None)
+            )
+        )
+        or (row_ids := _row_ids(item, attributes)) & allowed
         or (internal and row_ids and row_ids <= internal)
     )
     return filtered if isinstance(result, tuple) else list(filtered)
+
+
+def _is_provider_group_path(value: Any) -> bool:
+    """Return whether the path opens a provider group."""
+    if not isinstance(value, str):
+        return False
+    scheme, separator, sub_path = value.partition("://")
+    return bool(separator) and not sub_path and scheme.startswith(PROVIDER_GROUP_BROWSE_PREFIX)
 
 
 def _row_ids(item: Any, attributes: tuple[str, ...]) -> set[str]:

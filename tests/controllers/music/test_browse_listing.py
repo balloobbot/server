@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from music_assistant_models.config_entries import ProviderConfig
 from music_assistant_models.enums import (
     MediaType,
     ProviderFeature,
@@ -20,6 +20,7 @@ from music_assistant_models.media_items import (
     BrowseFolder,
     ItemMapping,
     Playlist,
+    Podcast,
     ProviderMapping,
     RecommendationFolder,
     UniqueList,
@@ -28,6 +29,8 @@ from music_assistant_models.media_items import (
 from music_assistant.controllers.music.constants import BROWSE_CACHE_EXPIRATION
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.plugin import PluginProvider
+from music_assistant.models.provider import Provider
+from music_assistant.providers.podcastfeed import SUPPORTED_FEATURES, PodcastMusicprovider
 
 from .helpers import create_track
 
@@ -389,7 +392,17 @@ async def test_browse_rejects_an_unsupported_sort_before_browsing(mass: MusicAss
 async def test_browse_root_is_searched_sorted_and_paged(mass: MusicAssistant) -> None:
     """The providers listed at the root are searched, sorted and paged like any folder."""
     providers = [
-        SimpleNamespace(domain=domain, instance_id=f"{domain}_1", name=name)
+        Provider(
+            mass,
+            MagicMock(domain=domain),
+            ProviderConfig(
+                type=ProviderType.MUSIC,
+                domain=domain,
+                instance_id=f"{domain}_1",
+                name=name,
+                values={},
+            ),
+        )
         for domain, name in (("zvuk", "Zvuk"), ("apple", "Apple Music"), ("deezer", "Deezer"))
     ]
 
@@ -409,3 +422,61 @@ async def test_browse_root_is_searched_sorted_and_paged(mass: MusicAssistant) ->
         assert await _root(sort_field=SortField.NAME) == ["Apple Music", "Deezer", "Zvuk"]
         assert await _root(search="deez") == ["Deezer"]
         assert await _root(limit=1, offset=1) == ["Apple Music"]
+
+
+async def test_browse_root_can_open_an_rss_podcast_directly(mass: MusicAssistant) -> None:
+    """An RSS source appears as a podcast with the feed's title and cover."""
+    config = ProviderConfig(
+        type=ProviderType.MUSIC,
+        domain="podcastfeed",
+        instance_id="podcastfeed--voice",
+        name="Podcast RSS Feed",
+        values={},
+    )
+    provider = PodcastMusicprovider(
+        mass, MagicMock(domain=config.domain, type=config.type), config, SUPPORTED_FEATURES
+    )
+    provider.feed_url = "https://example.com/feed.xml"
+    provider.podcast_id = "voice"
+    provider.parsed_podcast = {
+        "title": "The Voice Cast",
+        "cover_url": "https://example.com/voice.png",
+        "link": "https://example.com/voice",
+        "episodes": [
+            {
+                "guid": "first-episode",
+                "title": "First episode",
+                "enclosures": [{"url": "https://example.com/episode.mp3"}],
+            }
+        ],
+    }
+    other = _real_provider(mass, _LibraryProvider)
+    other.config.name = "Zebra"
+
+    with (
+        patch.object(mass, "get_providers_supporting_feature", return_value=[other, provider]),
+        patch.object(mass, "get_provider", return_value=provider),
+        patch.object(mass, "players", MagicMock(), create=True) as players,
+        patch(
+            "music_assistant.providers.podcastfeed.refresh_cached_podcast",
+            return_value=provider.parsed_podcast,
+        ),
+    ):
+        players.get_audio_source_providers.return_value = []
+        podcast, folder = await mass.music.browse(sort_field=SortField.NAME)
+        assert isinstance(podcast, Podcast)
+        assert podcast.name == "The Voice Cast"
+        assert podcast.image is not None
+        assert podcast.image.path == "https://example.com/voice.png"
+        assert podcast.uri == "podcastfeed--voice://podcast/voice"
+        assert isinstance(folder, BrowseFolder)
+        assert folder.path == "qobuz_1://"
+        opened = await mass.music.get_item(
+            podcast.media_type, podcast.item_id, podcast.provider, allow_update_metadata=False
+        )
+        assert opened.name == podcast.name
+        episodes = await mass.music.podcasts.episodes(podcast.item_id, podcast.provider)
+        assert [episode.item_id for episode in episodes] == ["first-episode"]
+
+        old_listing = await mass.music.browse(f"{podcast.provider}://")
+        assert _names(old_listing) == ["..", podcast.name]

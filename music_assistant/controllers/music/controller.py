@@ -1082,28 +1082,20 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 sort_direction=sort_direction,
                 random_seed=random_seed,
             )
-            if sort_field == SortField.NAME:
+            if sort_field == SortField.NAME and back_items:
                 # the folders come before the other items, as in a file browser
                 listed.sort(key=lambda item: not isinstance(item, BrowseFolder))
             listing = [*back_items, *listed]
             return listing[offset : offset + limit] if limit else listing[offset:]
 
         if not path or path == "root":
-            # root level; folder per provider that declares BROWSE
-            root_items: list[MediaItemType | BrowseFolder] = []
             providers_with_browse = self.mass.get_providers_supporting_feature(
                 ProviderFeature.BROWSE
             )
-            for prov in self._apply_user_provider_filter(providers_with_browse):
-                root_items.append(
-                    BrowseFolder(
-                        item_id="root",
-                        provider=prov.domain,
-                        path=f"{prov.instance_id}://",
-                        uri=f"{prov.instance_id}://",
-                        name=prov.name,
-                    )
-                )
+            root_items = [
+                prov.get_browse_root_item()
+                for prov in self._apply_user_provider_filter(providers_with_browse)
+            ]
             if await self._get_live_audio_sources(player_id):
                 root_items.append(
                     BrowseFolder(
